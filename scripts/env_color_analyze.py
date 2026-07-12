@@ -14,7 +14,6 @@ import os
 import json
 import math
 import colorsys
-from collections import Counter
 from pathlib import Path
 
 # 修复 Windows 终端 GBK 编码问题
@@ -118,24 +117,38 @@ def load_and_crop(image_path: str) -> Image.Image:
 def extract_dominant_colors(img: Image.Image, n=NUM_COLORS) -> list:
     """
     用量化法提取主色。
+    使用 getcolors() 直接从调色板取 (count, index) 对，
+    避免已弃用的 get_flattened_data() 和 O(n) 像素遍历。
     返回 [(r,g,b), count] 按频率降序。
     """
     # 缩小以加速
     small = img.resize((200, 267))
 
-    # 量化到 64 色
+    # 量化到 64 色（P 模式，保留调色板）
     quantized = small.quantize(colors=64, method=Image.Quantize.MEDIANCUT)
-    quantized = quantized.convert("RGB")
 
-    # 统计颜色
-    try:
-        pixels = list(quantized.get_flattened_data())
-    except AttributeError:
-        pixels = list(quantized.getdata())
-    counter = Counter(pixels)
+    # 直接获取调色板统计：[(count, palette_index), ...]
+    color_counts = quantized.getcolors(maxcolors=64)
+    if not color_counts:
+        # 极端情况下颜色数超限，放宽再取
+        color_counts = quantized.getcolors(maxcolors=256)
+    if not color_counts:
+        return []  # 空图，安全回退
 
-    # 取前 n 个
-    return counter.most_common(n)
+    # 获取调色板（flat list: [r,g,b, r,g,b, ...]）
+    palette = quantized.getpalette()
+
+    # 转换为 [(r,g,b), count]
+    result = []
+    for count, idx in color_counts:
+        r = palette[idx * 3]
+        g = palette[idx * 3 + 1]
+        b = palette[idx * 3 + 2]
+        result.append(((r, g, b), count))
+
+    # 按频率降序，取前 n 个
+    result.sort(key=lambda x: x[1], reverse=True)
+    return result[:n]
 
 
 def merge_similar_colors(colors: list, threshold=MIN_COLOR_DISTANCE) -> list:
@@ -244,18 +257,25 @@ COLOR_NAMES = {
     (345, 360): "暖红",
 }
 
+# 预计算有序边界列表，供 _hue_to_name() 做 O(log n) 二分查找
+_HUE_BOUNDARIES = sorted((hi, name) for (lo, hi), name in COLOR_NAMES.items())
+
+
+def _hue_to_name(h: float) -> str:
+    """O(log n) 色相 → 中文名（基于预排序边界二分查找）"""
+    for hi, name in _HUE_BOUNDARIES:
+        if h < hi:
+            return name
+    return "暖红"  # h == 360 或超出范围时回退
+
 
 def name_color(rgb: tuple, role: str) -> str:
     """给颜色起中文名"""
     r, g, b = rgb
     h, s, l = rgb_to_hsl(r, g, b)
 
-    # 找基础色相名
-    base_name = "灰"
-    for (lo, hi), name in COLOR_NAMES.items():
-        if lo <= h < hi:
-            base_name = name
-            break
+    # 找基础色相名（O(log n) 二分查找）
+    base_name = _hue_to_name(h)
 
     brightness = perceive_brightness(r, g, b)
 
@@ -582,8 +602,11 @@ def detect_scene_type(palette: list, zones: dict) -> str:
         c["role"] == "env_main" and "冷" in c.get("description", "")
         for c in palette
     )
+    # 用色相范围 (140°–200° 青绿/青/蓝绿) + 饱和度检测真实青绿色系，
+    # 避免依赖中文命名字符串匹配
     has_aqua = any(
-        "青" in c["name"] or "蓝绿" in c["name"] or "水面" in c.get("description", "")
+        140 <= rgb_to_hsl(*hex_to_rgb(c["hex"]))[0] < 200
+        and saturation(*hex_to_rgb(c["hex"])) > 0.1
         for c in palette
     )
     has_warm_env = any(

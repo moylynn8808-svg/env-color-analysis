@@ -142,8 +142,19 @@ def text_box(draw, xy, text, font, fill):
 # 几何色块（图片区域 overlay）
 # ============================================================
 
+# 几何色块透明度配置（按色块角色）
+# 对应 SKILL.md §9 的透明度建议范围
+GEOMETRY_ALPHA = {
+    "env_main": 55,         # 环境主色 → 25-40% 建议上限
+    "lit_white": 45,        # 受光白   → 20-35% 建议上限
+    "shadow": 70,           # 阴影色   → 30-50% 建议上限
+    "reflection": 55,       # 反光色   → 35-60%
+    "anchoring_dark": 90,   # 压重色   → 45-70% 建议上限
+}
+
+
 def draw_geometry_overlays(draw, w, h, palette):
-    """在图片区域绘制半透明几何色块"""
+    """在图片区域绘制半透明几何色块（透明度由 GEOMETRY_ALPHA 统一管理）"""
     env = [c for c in palette if c["role"] == "env_main"]
     lit = [c for c in palette if c["role"] == "lit_white"]
     shd = [c for c in palette if c["role"] == "shadow"]
@@ -156,7 +167,7 @@ def draw_geometry_overlays(draw, w, h, palette):
         y_bottom = int(h * (0.3 + i * 0.15))
         draw.polygon(
             (0, 0, w, 0, w, y_bottom + 40, 0, y_bottom),
-            fill=(r, g, b, 55),
+            fill=(r, g, b, GEOMETRY_ALPHA["env_main"]),
         )
 
     # 受光白 → 中央大矩形
@@ -165,7 +176,7 @@ def draw_geometry_overlays(draw, w, h, palette):
         r, g, b = hex_to_rgb(c["hex"])
         draw.rectangle(
             (int(w * 0.08), int(h * 0.15), int(w * 0.92), int(h * 0.78)),
-            fill=(r, g, b, 45),
+            fill=(r, g, b, GEOMETRY_ALPHA["lit_white"]),
         )
 
     # 阴影 → 底部暗带
@@ -175,7 +186,7 @@ def draw_geometry_overlays(draw, w, h, palette):
         y1 = y0 + int(h * 0.09)
         draw.polygon(
             (0, y0, w, y0 - 25, w, y1, 0, y1 + 30),
-            fill=(r, g, b, 70),
+            fill=(r, g, b, GEOMETRY_ALPHA["shadow"]),
         )
 
     # 反光 → 中下部椭圆光斑
@@ -183,21 +194,30 @@ def draw_geometry_overlays(draw, w, h, palette):
         r, g, b = hex_to_rgb(c["hex"])
         cx, cy = w // 2, int(h * (0.58 + i * 0.13))
         rx, ry = int(w * 0.45), int(h * 0.06)
-        draw.ellipse((cx - rx, cy - ry, cx + rx, cy + ry), fill=(r, g, b, 55))
+        draw.ellipse((cx - rx, cy - ry, cx + rx, cy + ry),
+                     fill=(r, g, b, GEOMETRY_ALPHA["reflection"]))
 
     # 压重色 → 最底部窄带
     if anc:
         c = anc[0]
         r, g, b = hex_to_rgb(c["hex"])
-        draw.rectangle((0, int(h * 0.88), w, h), fill=(r, g, b, 90))
+        draw.rectangle((0, int(h * 0.88), w, h),
+                       fill=(r, g, b, GEOMETRY_ALPHA["anchoring_dark"]))
 
 
 # ============================================================
 # 编号圆点
 # ============================================================
 
+def _has_overlap(x1, y1, x2, y2, min_dist=56):
+    """检查两个圆点是否重叠（欧几里得距离 < min_dist）"""
+    dx = x1 - x2
+    dy = y1 - y2
+    return (dx * dx + dy * dy) < (min_dist * min_dist)
+
+
 def draw_badges(draw, w, h, palette, fonts):
-    """在图片区域绘制编号圆点"""
+    """在图片区域绘制编号圆点（带碰撞检测，避免重叠）"""
     num_font = fonts["badge_num"]
 
     # 避开画面中央主体的预设位置
@@ -213,10 +233,29 @@ def draw_badges(draw, w, h, palette, fonts):
         (w - 80, h // 2),    # ⑨ 右中
     ]
 
+    placed = []  # 已放置圆点的 (x, y)
+    radius = 24
+    min_dist = radius * 2 + 10  # 两个圆点不重叠的最小间距
+
     for i, color in enumerate(palette[:9]):
         x, y = preset[i]
+
+        # 碰撞检测：与已放置圆点逐一对比，重叠则偏移
+        attempts = 0
+        while any(_has_overlap(x, y, px, py, min_dist) for px, py in placed):
+            x += 28
+            y += 12
+            attempts += 1
+            if attempts > 12:
+                break  # 防止无限循环
+
+        # 边界 clamp，防止偏移出画布
+        x = max(radius + 4, min(w - radius - 4, x))
+        y = max(radius + 4, min(h - radius - 4, y))
+
+        placed.append((x, y))
+
         r, g, b = hex_to_rgb(color["hex"])
-        radius = 24
 
         # 半透明填充圆
         draw.ellipse(
@@ -339,21 +378,32 @@ def draw_geometry_section(draw, x, y, palette, fonts):
 
 
 def draw_conclusion_section(draw, x, y, conclusion, fonts):
-    """结论区域"""
-    draw.text((x, y), "结论", font=fonts["subtitle"], fill=TEXT_DARK)
-    # 结论文字可能较长，分行
-    if len(conclusion) > 30:
-        # 在「由」之前断开
-        mid = conclusion.find("由")
-        if mid > 0:
-            line1 = conclusion[:mid + 1]
-            line2 = conclusion[mid + 1:]
-            draw.text((x, y + 38), line1, font=fonts["small"], fill=TEXT_MID)
-            draw.text((x, y + 60), line2, font=fonts["small"], fill=TEXT_MID)
+    """结论区域（按文本宽度自动换行）"""
+    font_title = fonts["subtitle"]
+    font_body = fonts["small"]
+    max_line_width = 280  # 右半区可用宽度
+
+    draw.text((x, y), "结论", font=font_title, fill=TEXT_DARK)
+
+    # 按宽度自适应换行，不再依赖硬编码的"由"字检测
+    chars = list(conclusion)
+    lines = []
+    current = ""
+    for ch in chars:
+        trial = current + ch
+        bbox = font_body.getbbox(trial)
+        if bbox[2] - bbox[0] > max_line_width and current:
+            lines.append(current)
+            current = ch
         else:
-            draw.text((x, y + 38), conclusion, font=fonts["small"], fill=TEXT_MID)
-    else:
-        draw.text((x, y + 38), conclusion, font=fonts["small"], fill=TEXT_MID)
+            current = trial
+    if current:
+        lines.append(current)
+
+    line_y = y + 38
+    for line in lines[:3]:  # 最多 3 行，超出截断
+        draw.text((x, line_y), line, font=font_body, fill=TEXT_MID)
+        line_y += 24
 
 
 # ============================================================
